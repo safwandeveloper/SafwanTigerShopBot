@@ -24,6 +24,7 @@ import {
   getBuffEmojiSpec,
   getBuffEnabled,
   getBuffName,
+  getBuffProductId,
   getBuffUnitPrice,
   getBuffWarranty,
   getEmoji,
@@ -57,9 +58,23 @@ async function showOrEdit(ctx: AppCtx, html: string, kb: InlineKeyboard): Promis
 }
 
 export function buffErrorText(err: unknown): string {
-  if (err instanceof BuffError) return `⚠️ ${escapeAttr(err.message)}`;
-  if (isBuffMigrationError(err)) return '⚠️ Buff Token is not ready yet. Please try again later.';
-  return '⚠️ Something went wrong. Please try again later.';
+  const warn = tgEmoji('freebie_warn');
+  if (err instanceof BuffError) return `${warn} ${escapeAttr(err.message)}`;
+  if (isBuffMigrationError(err)) return `${warn} Buff Token is not ready yet. Please try again later.`;
+  return `${warn} Something went wrong. Please try again later.`;
+}
+
+/**
+ * Buff Token shop product: the invite codes the user pasted for this
+ * product. `undefined` = not the Buff product, `false` = codes missing
+ * (the user was already told to send them again).
+ */
+export async function buffOrdersFor(ctx: AppCtx, productId: number): Promise<string | undefined | false> {
+  if (getBuffProductId() !== productId) return undefined;
+  const bp = ctx.session.buffProduct;
+  if (bp && bp.productId === productId && (ctx.session.qty[productId] ?? 0) === bp.totalQty) return bp.ordersText;
+  await ctx.answerCallbackQuery({ text: 'Please tap Buy Now and send your invite codes again.', show_alert: true });
+  return false;
 }
 
 function unitPriceLine(): string {

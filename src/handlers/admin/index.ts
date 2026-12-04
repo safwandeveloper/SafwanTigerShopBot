@@ -146,6 +146,8 @@ import {
   getProductColor,
   setProductColor,
   clearProductColor,
+  getBuffProductId,
+  setBuffProductId,
 } from '../../services/settings.js';
 import {
   FORMAT_ENTITY_TYPES,
@@ -3165,6 +3167,10 @@ async function showProductEditor(
     ).row();
   }
   kb.text(
+    getBuffProductId() === p.id ? '⚡ Buff Token product: ON' : '⚡ Buff Token product: OFF',
+    `adm:prod:buff:tog:${p.id}:${page}`,
+  ).row();
+  kb.text(
     p.unlimited_stock ? '♾ Unlimited: ON' : '♾ Unlimited: OFF',
     `adm:prod:unl:tog:${p.id}:${page}`,
   )
@@ -4282,6 +4288,26 @@ adminBot.callbackQuery(/^adm:prod:unl:tog:(\d+):(\d+)$/, async (ctx) => {
   await updateProduct(id, { unlimited_stock: !p.unlimited_stock });
   await ctx.answerCallbackQuery({
     text: !p.unlimited_stock ? '♾ Unlimited ON' : 'Unlimited OFF',
+  });
+  await showProductEditor(ctx, id, Number(ctx.match[2]));
+});
+
+// --- Buff Token product toggle: this product orders Buff tokens from TunVN ---
+adminBot.callbackQuery(/^adm:prod:buff:tog:(\d+):(\d+)$/, async (ctx) => {
+  const id = Number(ctx.match[1]);
+  const p = await getProduct(id);
+  if (!p) {
+    await ctx.answerCallbackQuery({ text: 'Not found' });
+    return;
+  }
+  const on = getBuffProductId() !== id;
+  await setBuffProductId(on ? id : null, ctx.from?.id);
+  if (on && !p.unlimited_stock) await updateProduct(id, { unlimited_stock: true });
+  await ctx.answerCallbackQuery({
+    text: on
+      ? 'Buff Token product ON: buyers paste invite code + amount, stock is unlimited.'
+      : 'Buff Token product OFF',
+    show_alert: on,
   });
   await showProductEditor(ctx, id, Number(ctx.match[2]));
 });
