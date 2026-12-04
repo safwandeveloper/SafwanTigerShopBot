@@ -6,12 +6,12 @@
  * failed lines are refunded too.
  */
 import type { Api } from 'grammy';
-import { findUserById, listSupplierApiSources } from '../db/queries.js';
+import { findUserById, listSupplierApiSources, setOrderDeliveredItems } from '../db/queries.js';
 import { supabase } from '../db/supabase.js';
 import { logger } from '../logger.js';
 import type { DBSupplierApiSource } from '../types.js';
 import * as adminLog from './adminLog.js';
-import { getBuffEnabled, getBuffMarkupPercent, setBuffUnitPrice } from './settings.js';
+import { getBuffEnabled, getBuffMarkupPercent, getBuffProductId, getEmoji, setBuffUnitPrice } from './settings.js';
 import { supplierRequestRaw } from './supplierApi.js';
 import { charge, credit } from './wallet.js';
 
@@ -80,6 +80,32 @@ export function isBuffMigrationError(err: unknown): boolean {
 }
 
 const money = (n: number) => Number(n.toFixed(4));
+
+/** Premium `<tg-emoji>` for a config EMOJI key (unicode fallback). */
+function pe(key: string): string {
+  const spec = getEmoji(key);
+  if (typeof spec !== 'object') return spec;
+  return spec.custom_emoji_id
+    ? `<tg-emoji emoji-id="${spec.custom_emoji_id}">${spec.unicode}</tg-emoji>`
+    : spec.unicode;
+}
+
+export function isBuffProductId(productId: number): boolean {
+  return getBuffProductId() === productId;
+}
+
+/** Plain-text delivery block stored on a Buff product order. */
+export function buffItemsText(buffOrderId: number | null, ordersText: string, status: string): string {
+  const head = buffOrderId ? `Buff order #B${buffOrderId}` : 'Buff order';
+  const codes = ordersText
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      const [code, qty] = l.split(' ');
+      return `${code} → ${qty}B`;
+    });
+  return [head, ...codes, `Status: ${status}`].join('\n');
+}
 
 export function buffSellPrice(costUsdt: number, markupPercent = getBuffMarkupPercent()): number {
   const raw = costUsdt * (1 + markupPercent / 100);
@@ -224,14 +250,18 @@ export async function placeBuffOrder(args: {
   maxPriceUsdt?: number;
   fixedQty?: number;
   freebieClaimId?: number | null;
+  /** Already paid elsewhere (shop product order): record it, never charge. */
+  paidUsdt?: number;
+  orderId?: number | null;
 }): Promise<BuffPlaceResult> {
-  if (args.channel !== 'freebie' && !getBuffEnabled()) {
+  const prepaid = args.paidUsdt !== undefined;
+  if (args.channel !== 'freebie' && !prepaid && !getBuffEnabled()) {
     throw new BuffError('disabled', 'Buff Token is turned off right now.', 503);
   }
   const quote = await quoteBuff(args.ordersText, args.fixedQty);
   if (!quote.fundable) throw new BuffError('unavailable', 'Buff service is busy. Please try again later.', 503);
-  const price = args.chargeUser ? quote.priceUsdt : 0;
-  if (args.maxPriceUsdt !== undefined && price > args.maxPriceUsdt + 1e-9) {
+  const price = prepaid ? money(Number(args.paidUsdt)) : args.chargeUser ? quote.priceUsdt : 0;
+  if (!prepaid && args.maxPriceUsdt !== undefined && price > args.maxPriceUsdt + 1e-9) {
     throw new BuffError('price_changed', `Price changed to $${price.toFixed(2)}. Please confirm again.`, 409, {
       price,
     });
@@ -255,6 +285,7 @@ export async function placeBuffOrder(args: {
     channel: args.channel,
     supplier_id: source.id,
     freebie_claim_id: args.freebieClaimId ?? null,
+    order_id: args.orderId ?? null,
     orders_text: quote.ordersText,
     total_qty: quote.totalQty,
     supplier_cost_usdt: quote.costUsdt,
@@ -309,7 +340,7 @@ export async function placeBuffOrder(args: {
   const reason = supplierMessage(json, status);
   const refunded = await refundBuff(row, price, 'rejected');
   await updateBuffOrder(row.id, {
-    status: args.chargeUser ? 'refunded' : 'failed',
+    status: args.chargeUser || prepaid ? 'refunded' : 'failed',
     refunded_usdt: refunded,
     supplier_response: json,
     error: reason,
@@ -325,6 +356,53 @@ export async function placeBuffOrder(args: {
     status === 429 || status === 503 ? 503 : 502,
     { refunded },
   );
+}
+
+/**
+ * Place the TunVN order for a paid Buff Token shop product order.
+ * Never throws: anything that fails before TunVN took the order is
+ * refunded to the wallet, and the returned text says what happened.
+ */
+export async function fulfilBuffProductOrder(args: {
+  api: Api;
+  userId: number;
+  ordersText: string;
+  paidUsdt: number;
+  orderId: number;
+}): Promise<{ text: string; refunded: number }> {
+  try {
+    const res = await placeBuffOrder({
+      api: args.api,
+      userId: args.userId,
+      ordersText: args.ordersText,
+      channel: 'bot',
+      chargeUser: false,
+      paidUsdt: args.paidUsdt,
+      orderId: args.orderId,
+    });
+    const status = res.status === 'placed'
+      ? 'Processing, tokens arrive in about 1-2 min'
+      : 'Being checked, you will get a message soon';
+    return { text: buffItemsText(res.order.id, res.order.orders_text, status), refunded: 0 };
+  } catch (err) {
+    const reason = err instanceof BuffError ? err.message : 'Buff order failed';
+    let refunded = err instanceof BuffError && err.extra.refunded !== undefined ? Number(err.extra.refunded) : -1;
+    if (refunded < 0) {
+      // Failed before a buff_orders row could take the money: refund in full.
+      refunded = 0;
+      try {
+        await credit(args.userId, money(args.paidUsdt), `buff_product_refund:${args.orderId}`, 'refund');
+        refunded = money(args.paidUsdt);
+      } catch (e) {
+        logger.error({ err: e, orderId: args.orderId }, 'buff product refund failed');
+      }
+    }
+    if (!(err instanceof BuffError)) logger.error({ err, orderId: args.orderId }, 'buff product order failed');
+    const status = refunded > 0
+      ? `Failed (${reason}). $${refunded.toFixed(2)} refunded to your wallet`
+      : `Failed (${reason}). Admin will check it`;
+    return { text: buffItemsText(null, args.ordersText, status), refunded };
+  }
 }
 
 async function notifyAdmin(api: Api, order: Pick<DBBuffOrder, 'id' | 'user_id' | 'channel' | 'orders_text' | 'price_usdt'> & { batch_id?: string | null }, text: string): Promise<void> {
@@ -370,8 +448,16 @@ async function pollOne(api: Api, source: DBSupplierApiSource, order: DBBuffOrder
 
   if (failedQty <= 0) {
     await updateBuffOrder(order.id, { status: 'done', supplier_response: json });
+    if (order.order_id) {
+      await setOrderDeliveredItems(order.order_id, buffItemsText(order.id, order.orders_text, 'Done, tokens credited'))
+        .catch((err) => logger.warn({ err, id: order.id }, 'buff order items update failed'));
+    }
     await api
-      .sendMessage(order.user_id, `✅ Buff Token order #B${order.id} is done. ${order.total_qty}B tokens were credited to your invite code.`)
+      .sendMessage(
+        order.user_id,
+        `${pe('freebie_ok')} <b>Buff Token order #B${order.id} is done.</b>\n${pe('freebie_item')} ${order.total_qty}B tokens were credited to your invite code.`,
+        { parse_mode: 'HTML' },
+      )
       .catch(() => undefined);
     return;
   }
@@ -390,10 +476,18 @@ async function pollOne(api: Api, source: DBSupplierApiSource, order: DBBuffOrder
   });
   const refundText = refunded > 0 ? ` $${refunded.toFixed(2)} was refunded to your wallet.` : '';
   const freebieText = order.channel === 'freebie' && allFailed ? ' Your freebie claim was given back, you can try again.' : '';
+  if (order.order_id) {
+    const st = allFailed ? 'Failed' : `${failedQty}B of ${total}B failed`;
+    await setOrderDeliveredItems(
+      order.order_id,
+      buffItemsText(order.id, order.orders_text, `${st} (${failedCodes.join(', ')}).${refundText}`),
+    ).catch((err) => logger.warn({ err, id: order.id }, 'buff order items update failed'));
+  }
   await api
     .sendMessage(
       order.user_id,
-      `⚠️ Buff Token order #B${order.id}: ${allFailed ? 'failed' : `${failedQty}B of ${total}B failed`} (${failedCodes.join(', ')}).${refundText}${freebieText}`,
+      `${pe('freebie_warn')} <b>Buff Token order #B${order.id}:</b> ${allFailed ? 'failed' : `${failedQty}B of ${total}B failed`} (${failedCodes.join(', ')}).${refundText}${freebieText}`,
+      { parse_mode: 'HTML' },
     )
     .catch(() => undefined);
 }

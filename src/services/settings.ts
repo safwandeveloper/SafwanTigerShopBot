@@ -482,6 +482,16 @@ export function getBuffEnabled(): boolean {
   return v === true || v === 'true';
 }
 
+/** Product that sells Buff Token as a normal shop product (null = none). */
+export function getBuffProductId(): number | null {
+  const n = Number(cache.get('buff.product_id'));
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+export async function setBuffProductId(id: number | null, updated_by?: number): Promise<void> {
+  await setSetting('buff.product_id', id ?? 0, updated_by);
+  cache.set('buff.product_id', id ?? 0);
+}
+
 /** Shop-card name for the Buff Token feature. Default "Buff Token Muse AI". */
 export function getBuffName(): string {
   const v = getTextOverride('buff_name');

@@ -1,4 +1,6 @@
-import { getBuffEnabled, getBuffPosition } from '../services/settings.js';
+import { getBuffEnabled, getBuffPosition, getBuffProductId, getEmoji } from '../services/settings.js';
+import { BUFF_MAX_LINES, BUFF_QTY_MAX, BUFF_QTY_MIN, fulfilBuffProductOrder, quoteBuff } from '../services/buff.js';
+import { buffErrorText, buffOrdersFor, tgEmoji } from './buff.js';
 import type { Composer } from 'grammy';
 import { InlineKeyboard, InputFile } from 'grammy';
 import {
@@ -168,7 +170,7 @@ export async function showShopHome(ctx: AppCtx, page = 0) {
   // total counts live in the keyboard footer where they don't
   // clutter the body copy.
   const html = renderMdHtml(ctx.t('shop.home.header'));
-  const kb = shopProductsKeyboard(ctx.lang, pageRows, safePage, totalPages, ctx.user.currency ?? 'USDT', { allMode, buff: getBuffEnabled() ? { position: getBuffPosition() } : null });
+  const kb = shopProductsKeyboard(ctx.lang, pageRows, safePage, totalPages, ctx.user.currency ?? 'USDT', { allMode, buff: getBuffEnabled() && !getBuffProductId() ? { position: getBuffPosition() } : null });
   if (ctx.callbackQuery) {
     await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb });
   } else {
@@ -282,6 +284,13 @@ function renderStoredProductText(raw: string | null | undefined, fallbackMarkdow
  * animated glyph. Bot-owner-supplied custom_emoji_id values live in
  * the EMOJI map in `config/index.ts`.
  */
+/** Premium emoji marker for markdown templates (`renderMdHtml`). */
+function ce(key: string): string {
+  const spec = getEmoji(key);
+  if (typeof spec !== 'object') return spec;
+  return spec.custom_emoji_id ? `{{ce:${spec.custom_emoji_id}|${spec.unicode}}}` : spec.unicode;
+}
+
 function productPageText(
   ctx: AppCtx,
   p: NonNullable<Awaited<ReturnType<typeof getProduct>>>,
@@ -301,7 +310,9 @@ function productPageText(
     ctx.t('shop.product.line.name', { name: p.name, emoji: productEmoji }),
   ];
   lines.push(
-    ctx.t('shop.product.line.price', { price: formatPriceWithCurrency(p.price, ctx.user.currency) }),
+    ctx.t('shop.product.line.price', {
+      price: formatPriceWithCurrency(p.price, ctx.user.currency) + (getBuffProductId() === p.id ? ' / 1B' : ''),
+    }),
     ctx.t('shop.product.line.stock', { stock: stockLabel }),
     ctx.t('shop.product.line.warranty', { warranty: p.warranty ?? '—' }),
   );
@@ -338,6 +349,19 @@ function productPageText(
         }));
   }
 
+  if (getBuffProductId() === p.id) {
+    lines.push(
+      '',
+      `${ce('freebie_desc')} *How to buy:*`,
+      `${ce('freebie_tap')} Tap *Buy Now*`,
+      `${ce('api_key')} Paste invite code + amount (B), one per line: \`ABBADJ 20\``,
+      `${ce('direct_pay_total')} Pick a payment method and pay`,
+      `${ce('freebie_ok')} Tokens arrive in about 1-2 min, auto refund if it fails`,
+      '',
+      ctx.t('shop.product.line.balance', { balance: formatPriceWithCurrency(ctx.user.balance, ctx.user.currency) }),
+    );
+    return lines.join('\n');
+  }
   lines.push('', ctx.t('shop.product.line.qty', { qty }));
   // Total Amount: when a promo applies, render gross → effective as
   // a strikethrough so the buyer sees the saving inline. When no
@@ -498,10 +522,12 @@ async function finalizeOrderDelivery(args: {
   paidVia: string;
   balanceAfter: number;
   confirmationText: string;
+  /** Buff Token product: `CODE QTY` lines to order from TunVN. */
+  buffOrdersText?: string;
 }): Promise<void> {
-  const { ctx, product: p, qty, total, discount, order, paidVia, balanceAfter, confirmationText } = args;
-  const preorder = isPreorder(p, qty);
-  const manualForm = productHasDeliveryForm(p);
+  const { ctx, product: p, qty, total, discount, order, paidVia, balanceAfter, confirmationText, buffOrdersText } = args;
+  const preorder = !buffOrdersText && isPreorder(p, qty);
+  const manualForm = !buffOrdersText && productHasDeliveryForm(p);
   if (!preorder) {
     await decrementProductStock(p.id, qty);
   }
@@ -511,7 +537,17 @@ async function finalizeOrderDelivery(args: {
   // pool. When the pool is empty (or short), fall back to a
   // "manual delivery" placeholder; the admin gets pinged via
   // logOrderCreated either way.
-  const supplierOrder = preorder || manualForm
+  const buffResult = buffOrdersText
+    ? await fulfilBuffProductOrder({
+        api: ctx.api,
+        userId: ctx.user.telegram_id,
+        ordersText: buffOrdersText,
+        paidUsdt: total,
+        orderId: order.id,
+      })
+    : null;
+  if (buffResult) ctx.session.buffProduct = undefined;
+  const supplierOrder = preorder || manualForm || buffResult
     ? null
     : await trySupplierAutoOrder({
         localProductId: p.id,
@@ -539,7 +575,9 @@ async function finalizeOrderDelivery(args: {
             lowBalance: failure.lowBalance,
           }).catch((err) => logger.warn({ err }, 'supplier failure admin log failed')),
       });
-  const claimed = preorder || manualForm
+  const claimed = buffResult
+    ? buffResult.text.split('\n')
+    : preorder || manualForm
     ? []
     : supplierOrder
       ? supplierOrder.items
@@ -909,6 +947,66 @@ function validateQty(candidate: string | number, max: number): number | null {
   const ceiling = Math.max(0, max);
   if (n < QTY_MIN || n > ceiling) return null;
   return n;
+}
+
+/** Buy Now payment-method picker (wallet / direct pay). */
+async function paymentPickerView(
+  ctx: AppCtx,
+  raw: DBProduct,
+): Promise<{ html: string; kb: ReturnType<typeof paymentMethodKeyboard> }> {
+  const p = await applyUserPriceToProduct(ctx.user.telegram_id, raw);
+  const qty = ctx.session.qty[p.id] ?? QTY_MIN;
+  const promo = await resolvePromo(ctx.user.telegram_id, p.id, qty, p.price);
+  const { discount, total } = priceBreakdown(p.price, qty, promo);
+  const text = ctx.t('shop.pay.title', {
+    name: p.name,
+    qty,
+    total: formatPriceWithCurrency(total, ctx.user.currency),
+    balance: formatPriceWithCurrency(ctx.user.balance, ctx.user.currency),
+    // Per-product unicode emoji rendered behind the product name.
+    // The premium auto-scan in `renderMdHtml` upgrades it to the
+    // animated `<tg-emoji>` if a `custom_emoji_id` is configured.
+    emoji: p.emoji === '🛒' ? '' : (p.emoji ?? ''),
+    promo_line: renderPromoLine(ctx, promo, discount),
+    referral_line: '',
+  });
+  const bp = ctx.session.buffProduct;
+  const buffLines =
+    getBuffProductId() === p.id && bp?.productId === p.id
+      ? '\n\n' +
+        bp.ordersText
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => {
+            const [code, amount] = l.split(' ');
+            return `${ce('api_key')} \`${code}\` → *${amount}B*`;
+          })
+          .join('\n')
+      : '';
+  return {
+    html: renderMdHtml(text + buffLines),
+    kb: paymentMethodKeyboard(ctx.lang, p, { showReferralPay: false }),
+  };
+}
+
+/** Buff Token product: ask for `INVITE_CODE QTY` lines. */
+async function showBuffCodePrompt(ctx: AppCtx, productId: number): Promise<void> {
+  ctx.session.userFlow = { type: 'buff_product_input', step: 'value', data: { productId } };
+  const html = [
+    `${tgEmoji('qty_prompt_pencil')} <b>Paste your invite code and amount</b> (billion tokens), one per line:`,
+    '<code>ABBADJ 20</code>',
+    '<code>XYZ123 5</code>',
+    '',
+    `${tgEmoji('freebie_item')} ${BUFF_QTY_MIN}-${BUFF_QTY_MAX}B per code · up to ${BUFF_MAX_LINES} codes`,
+    `${tgEmoji('freebie_kind')} You will pick a payment method next`,
+  ].join('\n');
+  const kb = new InlineKeyboard();
+  inlineBtn(kb, ctx.lang, 'back', `prod:${productId}`);
+  try {
+    await ctx.editMessageText(html, { parse_mode: 'HTML', reply_markup: kb });
+  } catch {
+    await ctx.reply(html, { parse_mode: 'HTML', reply_markup: kb });
+  }
 }
 
 export function registerShop(bot: Composer<AppCtx>): void {
@@ -1596,28 +1694,69 @@ export function registerShop(bot: Composer<AppCtx>): void {
       await ctx.answerCallbackQuery({ text: ctx.t('err.unknown_action') });
       return;
     }
-    const p = await applyUserPriceToProduct(ctx.user.telegram_id, raw);
-    const qty = ctx.session.qty[id] ?? QTY_MIN;
-    const promo = await resolvePromo(ctx.user.telegram_id, p.id, qty, p.price);
-    const { discount, total } = priceBreakdown(p.price, qty, promo);
-    const referral = await getReferralPaymentState(ctx, p, qty);
-    const text = ctx.t('shop.pay.title', {
-      name: p.name,
-      qty,
-      total: formatPriceWithCurrency(total, ctx.user.currency),
-      balance: formatPriceWithCurrency(ctx.user.balance, ctx.user.currency),
-      // Per-product unicode emoji rendered behind the product name.
-      // The premium auto-scan in `renderMdHtml` upgrades it to the
-      // animated `<tg-emoji>` if a `custom_emoji_id` is configured.
-      emoji: p.emoji === '🛒' ? '' : (p.emoji ?? ''),
-      promo_line: renderPromoLine(ctx, promo, discount),
-      referral_line: '',
-    });
+    if (getBuffProductId() === id && ctx.session.buffProduct?.productId !== id) {
+      await ctx.answerCallbackQuery();
+      await showBuffCodePrompt(ctx, id);
+      return;
+    }
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText(renderMdHtml(text), {
-      parse_mode: 'HTML',
-      reply_markup: paymentMethodKeyboard(ctx.lang, p, { showReferralPay: false }),
-    });
+    const view = await paymentPickerView(ctx, raw);
+    await ctx.editMessageText(view.html, { parse_mode: 'HTML', reply_markup: view.kb });
+  });
+
+  // Buff Token product: Buy Now → paste invite codes → payment picker.
+  bot.callbackQuery(/^bfp:(\d+)$/, async (ctx) => {
+    const id = Number(ctx.match[1]);
+    const raw = await getProduct(id);
+    if (!raw || !raw.active || getBuffProductId() !== id) {
+      await ctx.answerCallbackQuery({ text: ctx.t('err.unknown_action') });
+      return;
+    }
+    ctx.session.buffProduct = undefined;
+    await ctx.answerCallbackQuery();
+    await showBuffCodePrompt(ctx, id);
+  });
+
+  bot.on('message:text', async (ctx, next) => {
+    const flow = ctx.session.userFlow;
+    if (!flow || flow.type !== 'buff_product_input') return next();
+    const text = ctx.message.text.trim();
+    if (text.startsWith('/')) {
+      ctx.session.userFlow = undefined;
+      return next();
+    }
+    const id = flow.data.productId;
+    const raw = await getProduct(id);
+    if (!raw || !raw.active || getBuffProductId() !== id) {
+      ctx.session.userFlow = undefined;
+      return next();
+    }
+    await ctx.replyWithChatAction('typing').catch(() => undefined);
+    let quote: Awaited<ReturnType<typeof quoteBuff>>;
+    try {
+      quote = await quoteBuff(text);
+    } catch (err) {
+      await ctx.reply(`${buffErrorText(err)}\n\nSend again, e.g. <code>ABBADJ 20</code>`, { parse_mode: 'HTML' });
+      return;
+    }
+    if (!quote.fundable) {
+      await ctx.reply(`${tgEmoji('freebie_warn')} Buff service is busy right now. Please try again in a few minutes.`, {
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    ctx.session.userFlow = undefined;
+    ctx.session.buffProduct = { productId: id, ordersText: quote.ordersText, totalQty: quote.totalQty };
+    ctx.session.qty[id] = quote.totalQty;
+    const p = await applyUserPriceToProduct(ctx.user.telegram_id, raw);
+    if (quote.costUsdt > p.price * quote.totalQty) {
+      logger.warn(
+        { productId: id, cost: quote.costUsdt, price: p.price, qty: quote.totalQty },
+        'buff product price is below the TunVN cost',
+      );
+    }
+    const view = await paymentPickerView(ctx, raw);
+    await ctx.reply(view.html, { parse_mode: 'HTML', reply_markup: view.kb });
   });
 
   // Wallet-payment branch of the new payment-method picker. Shows a
@@ -1626,6 +1765,7 @@ export function registerShop(bot: Composer<AppCtx>): void {
   // taps the confirm button (`pay:wallet:do:<id>`).
   bot.callbackQuery(/^pay:wallet:(\d+)$/, async (ctx) => {
     const id = Number(ctx.match[1]);
+    if ((await buffOrdersFor(ctx, id)) === false) return;
     const raw = await getProduct(id);
     if (!raw) {
       await ctx.answerCallbackQuery({ text: ctx.t('err.unknown_action') });
@@ -1673,6 +1813,8 @@ export function registerShop(bot: Composer<AppCtx>): void {
   // user confirmed via the `pay:wallet:<id>` confirmation card.
   bot.callbackQuery(/^pay:wallet:do:(\d+)$/, async (ctx) => {
     const id = Number(ctx.match[1]);
+    const buffOrdersText = await buffOrdersFor(ctx, id);
+    if (buffOrdersText === false) return;
     const raw = await getProduct(id);
     if (!raw) {
       await ctx.answerCallbackQuery({ text: ctx.t('err.unknown_action') });
@@ -1733,6 +1875,7 @@ export function registerShop(bot: Composer<AppCtx>): void {
         paidVia: 'Wallet balance',
         balanceAfter: newBalance,
         confirmationText,
+        buffOrdersText,
       });
     } catch (e: unknown) {
       const code = (e as { code?: string }).code;

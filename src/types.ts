@@ -359,6 +359,8 @@ export type OrderIntent = {
   discount: number;
   promo_id: number | null;
   total: number;
+  /** Buff Token product: `CODE QTY` lines to order after payment. */
+  buff_orders_text?: string;
 };
 
 export type DBGiftCode = {

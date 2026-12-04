@@ -559,6 +559,12 @@ export type AdminFlow =
  */
 export type UserFlow =
   | {
+      /** Buff Token product: next text message is `INVITE_CODE QTY` lines. */
+      type: 'buff_product_input';
+      step: 'value';
+      data: { productId: number };
+    }
+  | {
       /** Buff Token: next text message is `INVITE_CODE QTY` lines. */
       type: 'buff_input';
       step: 'value';
@@ -970,6 +976,8 @@ export type SessionData = {
   forceJoinRequired?: boolean;
   /** Buff Token order waiting for the user's Confirm tap. */
   buffPending?: { ordersText: string; price: number };
+  /** Buff Token product: invite codes waiting for the payment step. */
+  buffProduct?: { productId: number; ordersText: string; totalQty: number };
 };
 
 export type SessionCtx = Context & SessionFlavor<SessionData>;

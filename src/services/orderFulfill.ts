@@ -38,6 +38,7 @@ import * as adminLog from './adminLog.js';
 import { renderMdHtml } from './premium.js';
 import { buildOrderDeliveredChunks } from './orderRender.js';
 import { trySupplierAutoOrder } from './supplierApi.js';
+import { fulfilBuffProductOrder } from './buff.js';
 import { InlineKeyboard, inlineBtn } from '../keyboards/helpers.js';
 import {
   maybeStartDeliveryFormFromApi,
@@ -120,8 +121,9 @@ export async function fulfilOrderForDeposit(args: {
   const lang = user?.language ?? env.DEFAULT_LANG;
   const t = (key: string, vars?: Record<string, string | number>) =>
     translate(lang, key, vars);
-  const preorder = !product.unlimited_stock && product.stock < intent.qty;
-  const manualForm = productHasDeliveryForm(product);
+  const buffOrdersText = intent.buff_orders_text;
+  const preorder = !buffOrdersText && !product.unlimited_stock && product.stock < intent.qty;
+  const manualForm = !buffOrdersText && productHasDeliveryForm(product);
 
   const order = await createOrder({
     user_id: deposit.user_id,
@@ -139,7 +141,16 @@ export async function fulfilOrderForDeposit(args: {
   }
   const publicId = publicOrderId(order);
   const paidVia = paidViaLabel(provider, methodName);
-  const supplierOrder = preorder || manualForm
+  const buffResult = buffOrdersText
+    ? await fulfilBuffProductOrder({
+        api,
+        userId: deposit.user_id,
+        ordersText: buffOrdersText,
+        paidUsdt: Number(intent.total),
+        orderId: order.id,
+      })
+    : null;
+  const supplierOrder = preorder || manualForm || buffResult
     ? null
     : await trySupplierAutoOrder({
         localProductId: intent.product_id,
@@ -167,7 +178,9 @@ export async function fulfilOrderForDeposit(args: {
             lowBalance: failure.lowBalance,
           }).catch((err) => logger.warn({ err }, 'direct-pay: supplier failure admin log failed')),
       });
-  const claimed = preorder || manualForm
+  const claimed = buffResult
+    ? buffResult.text.split('\n')
+    : preorder || manualForm
     ? []
     : supplierOrder
       ? supplierOrder.items

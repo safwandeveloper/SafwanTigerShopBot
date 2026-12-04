@@ -3,7 +3,7 @@ import { formatPriceWithCurrency } from '../../config/currencies.js';
 import { EMOJI, PRODUCTS_PER_PAGE, colorModeToStyle, type Lang } from '../../config/index.js';
 import { inlineBtn, inlineCopyText } from './helpers.js';
 import {
-  getBuffEmojiSpec,
+  getBuffEmojiSpec, getBuffProductId,
   getBuffName,
   getBuffUnitPrice,
   getCategoryColor,
@@ -274,24 +274,29 @@ export function productKeyboard(
   shareUrl: string,
 ): InlineKeyboard {
   const kb = new InlineKeyboard();
-  const inStock = product.unlimited_stock || product.stock > 0;
+  // Buff Token product: amounts come from the pasted invite codes, so
+  // no qty stepper; Buy Now asks for the codes first.
+  const isBuff = getBuffProductId() === product.id;
+  const inStock = isBuff || product.unlimited_stock || product.stock > 0;
   // Inline qty stepper first: ➖ on the left, the live qty in the
   // middle (tap is a no-op — it's a label), ➕ on the right.
   // Out-of-stock products use the same controls as a preorder
   // surface; handlers cap preorder qty at QTY_MAX instead of stock 0.
-  inlineBtn(kb, lang, 'qty_minus', `qty:${product.id}:dec`);
-  kb.text(String(qty), 'noop:qty');
-  inlineBtn(kb, lang, 'qty_plus', `qty:${product.id}:inc`);
-  kb.row();
+  if (!isBuff) {
+    inlineBtn(kb, lang, 'qty_minus', `qty:${product.id}:dec`);
+    kb.text(String(qty), 'noop:qty');
+    inlineBtn(kb, lang, 'qty_plus', `qty:${product.id}:inc`);
+    kb.row();
+  }
   // Buy Now / Pre Order sits directly under the stepper so the user's
   // tap path is "set qty → buy".
-  inlineBtn(kb, lang, inStock ? 'buy_now' : 'pre_order', `buy:${product.id}`);
+  inlineBtn(kb, lang, inStock ? 'buy_now' : 'pre_order', isBuff ? `bfp:${product.id}` : `buy:${product.id}`);
   kb.row();
   // 1) Refresh re-fetches and re-renders the product page so any
   // out-of-band stock / wallet balance updates show up. 2) Custom
   // Quantity opens the numeric keypad.
   inlineBtn(kb, lang, 'refresh', `prod:${product.id}`);
-  inlineBtn(kb, lang, 'custom_qty', `qty:${product.id}:custom`);
+  if (!isBuff) inlineBtn(kb, lang, 'custom_qty', `qty:${product.id}:custom`);
   kb.row();
   // Topup Wallet removed; replaced with a 1-tap *copy* link to
   // this product. Tapping copies the deep-link URL to the user's

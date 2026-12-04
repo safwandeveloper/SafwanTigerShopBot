@@ -67,6 +67,7 @@ import type {
 import { renderPaymentMethodTutorial } from '../services/payMethodTutorialView.js';
 import { createInvoice } from '../services/cryptoPay.js';
 import { ceilUsdtBase, reserveUniqueUsdtAmount } from '../services/usdtQuote.js';
+import { isBuffProductId } from '../services/buff.js';
 
 const LTC_QUOTE_TTL_MIN = 10;
 
@@ -174,6 +175,9 @@ async function buildIntent(
   const p = await applyUserPriceToProduct(ctx.user.telegram_id, raw);
   const promo = await resolvePromo(ctx.user.telegram_id, p.id, qty, p.price);
   const { discount, total } = priceBreakdown(p.price, qty, promo);
+  const bp = ctx.session.buffProduct;
+  const buffText =
+    isBuffProductId(p.id) && bp && bp.productId === p.id && bp.totalQty === qty ? bp.ordersText : undefined;
   return {
     product_id: p.id,
     product_name: p.name,
@@ -182,6 +186,7 @@ async function buildIntent(
     discount,
     promo_id: promo?.promo.id ?? null,
     total,
+    ...(buffText ? { buff_orders_text: buffText } : {}),
   };
 }
 
@@ -199,6 +204,10 @@ export function registerDirectPay(bot: Composer<AppCtx>): void {
     const p = await applyUserPriceToProduct(ctx.user.telegram_id, raw);
     const qty = ctx.session.qty[id] ?? QTY_MIN;
     const intent = await buildIntent(ctx, raw, qty);
+    if (isBuffProductId(raw.id) && !intent.buff_orders_text) {
+      await ctx.answerCallbackQuery({ text: 'Please tap Buy Now and send your invite codes again.', show_alert: true });
+      return;
+    }
 
     const methods = (await listPaymentMethods()).filter((m) => m.provider !== 'manual');
     if (methods.length === 0) {
@@ -293,6 +302,10 @@ export function registerDirectPay(bot: Composer<AppCtx>): void {
     }
     const qty = ctx.session.qty[productId] ?? QTY_MIN;
     const intent = await buildIntent(ctx, raw, qty);
+    if (isBuffProductId(raw.id) && !intent.buff_orders_text) {
+      await ctx.answerCallbackQuery({ text: 'Please tap Buy Now and send your invite codes again.', show_alert: true });
+      return;
+    }
 
     await ctx.answerCallbackQuery();
 
