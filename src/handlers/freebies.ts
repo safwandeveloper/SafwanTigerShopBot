@@ -3,7 +3,7 @@
  */
 import { InlineKeyboard, type Composer } from 'grammy';
 import { colorModeToStyle, type ColorMode } from '../../config/index.js';
-import { countReferralsAfter } from '../db/queries.js';
+import { getReferralBalance } from '../db/queries.js';
 import {
   claimFreebie,
   countFreebieClaims,
@@ -91,11 +91,12 @@ export async function showFreebieDetail(ctx: AppCtx, id: number): Promise<void> 
     await showFreebiesList(ctx);
     return;
   }
-  const [remaining, used, refs] = await Promise.all([
+  const [remaining, used, refBalance] = await Promise.all([
     freebieRemaining(f),
     countFreebieClaims(f.id, ctx.user.telegram_id),
-    f.min_refs > 0 ? countReferralsAfter(ctx.user.telegram_id, f.created_at) : Promise.resolve(0),
+    f.min_refs > 0 ? getReferralBalance(ctx.user.telegram_id) : Promise.resolve(null),
   ]);
+  const refs = refBalance?.available ?? 0;
   const stockText = remaining === null ? 'Unlimited' : remaining > 0 ? String(remaining) : 'Out of stock';
   const limitText = f.per_user_limit > 0 ? String(f.per_user_limit) : '∞';
   const lines = [
@@ -114,7 +115,7 @@ export async function showFreebieDetail(ctx: AppCtx, id: number): Promise<void> 
     lines.push(
       '',
       '{freebie_unlock}  <b>Unlock conditions:</b>',
-      `• Invite ${f.min_refs} ${friends} (since this freebie went live)`,
+      `• Have ${f.min_refs} ${friends} in your referral balance`,
     );
   }
   lines.push('', '{freebie_free_end}  <i>Free — no payment needed.</i>');
@@ -156,7 +157,7 @@ async function claim(ctx: AppCtx, id: number): Promise<void> {
     return;
   }
   if (f.min_refs > 0) {
-    const have = await countReferralsAfter(ctx.user.telegram_id, f.created_at);
+    const have = (await getReferralBalance(ctx.user.telegram_id)).available;
     if (have < f.min_refs) {
       await ctx.answerCallbackQuery({
         text: ctx.t('freebie.need_refs', { required: f.min_refs, have }),
@@ -235,7 +236,7 @@ async function quoteBuffFreebie(ctx: AppCtx, freebieId: number, text: string): P
     return;
   }
   if (f.min_refs > 0) {
-    const have = await countReferralsAfter(ctx.user.telegram_id, f.created_at);
+    const have = (await getReferralBalance(ctx.user.telegram_id)).available;
     if (have < f.min_refs) {
       ctx.session.userFlow = undefined;
       await ctx.reply(ctx.t('freebie.need_refs', { required: f.min_refs, have }));

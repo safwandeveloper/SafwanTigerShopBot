@@ -371,7 +371,7 @@ async function getReferralAdjustmentTotal(user_id: number): Promise<number> {
 }
 
 export async function getReferralBalance(user_id: number): Promise<ReferralBalance> {
-  const [total, spendRows, conversionRows] = await Promise.all([
+  const [total, spendRows, conversionRows, freebieRows] = await Promise.all([
     countReferrals(user_id),
     supabase
       .from('referral_redemptions')
@@ -379,6 +379,10 @@ export async function getReferralBalance(user_id: number): Promise<ReferralBalan
       .eq('user_id', user_id),
     supabase
       .from('referral_conversions')
+      .select('refs_spent')
+      .eq('user_id', user_id),
+    supabase
+      .from('freebie_claims')
       .select('refs_spent')
       .eq('user_id', user_id),
   ]);
@@ -390,6 +394,10 @@ export async function getReferralBalance(user_id: number): Promise<ReferralBalan
     logger.error({ err: conversionRows.error, user_id }, 'getReferralBalance conversions failed');
     throw conversionRows.error;
   }
+  const freebieSpentRows = freebieRows.error ? [] : (freebieRows.data ?? []);
+  if (freebieRows.error) {
+    logger.warn({ err: freebieRows.error, user_id }, 'getReferralBalance freebie spends missing — counting as 0');
+  }
   const purchaseSpent = (spendRows.data ?? []).reduce(
     (sum, row) => sum + Number((row as { referral_cost?: number }).referral_cost ?? 0),
     0,
@@ -398,8 +406,12 @@ export async function getReferralBalance(user_id: number): Promise<ReferralBalan
     (sum, row) => sum + Number((row as { refs_spent?: number }).refs_spent ?? 0),
     0,
   );
+  const freebieSpent = freebieSpentRows.reduce(
+    (sum, row) => sum + Number((row as { refs_spent?: number }).refs_spent ?? 0),
+    0,
+  );
   const adjustment = await getReferralAdjustmentTotal(user_id);
-  const spent = purchaseSpent + convertedSpent;
+  const spent = purchaseSpent + convertedSpent + freebieSpent;
   const adjustedTotal = Math.max(0, total + adjustment);
   return {
     total: adjustedTotal,

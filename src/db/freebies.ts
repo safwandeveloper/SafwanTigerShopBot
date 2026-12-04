@@ -58,7 +58,7 @@ export type FreebiePatch = Partial<
   >
 >;
 
-export type FreebieClaimError = 'FREEBIE_INACTIVE' | 'FREEBIE_LIMIT' | 'FREEBIE_OUT';
+export type FreebieClaimError = 'FREEBIE_INACTIVE' | 'FREEBIE_LIMIT' | 'FREEBIE_OUT' | 'FREEBIE_REFS';
 
 export class FreebieClaimFailed extends Error {
   constructor(public readonly code: FreebieClaimError) {
@@ -197,7 +197,7 @@ export async function claimFreebie(
     p_user_id: userId,
   });
   if (error) {
-    for (const code of ['FREEBIE_INACTIVE', 'FREEBIE_LIMIT', 'FREEBIE_OUT'] as const) {
+    for (const code of ['FREEBIE_INACTIVE', 'FREEBIE_LIMIT', 'FREEBIE_OUT', 'FREEBIE_REFS'] as const) {
       if (error.message.includes(code)) throw new FreebieClaimFailed(code);
     }
     logger.error({ err: error, freebieId, userId }, 'claimFreebie failed');
